@@ -19,6 +19,8 @@ Commands:
                              create scseries-probe-* volume, map to each server, print the
                              CSP PublishInfo, wait for host checks, unmap, delete
   cleanup                    unmap and delete leftover scseries-probe-* volumes (asks first)
+  luns [<server>...]         read-only: LUN numbers a server sees for more than one volume
+                             (the array numbers LUNs per port pair; see docs/operations.md)
 """
 import argparse
 import base64
@@ -272,6 +274,27 @@ def cmd_lifecycle(sc, a):
         unmap_and_delete(sc, vol, keep=a.keep)
 
 
+def cmd_luns(sc, a):
+    sc.login()
+    profiles = {p["instanceId"]: p.get("volume", {}).get("instanceName", "?")
+                for p in sc.getlist("ScMappingProfile", scSerialNumber=sc.ssn)}
+    seen = {}
+    for m in sc.getlist("ScMapping", scSerialNumber=sc.ssn):
+        server = (m.get("server") or {}).get("instanceName", "?")
+        if a.server and server not in a.server:
+            continue
+        volume = profiles.get((m.get("profile") or {}).get("instanceId"), "?")
+        port = (m.get("controllerPort") or {}).get("instanceName", "?")
+        seen.setdefault((server, m.get("lun")), {}).setdefault(volume, set()).add(port)
+    shared = 0
+    for (server, lun), vols in sorted(seen.items(), key=lambda kv: (kv[0][0], kv[0][1] or 0)):
+        if len(vols) < 2:
+            continue
+        shared += 1
+        print(f"{server:24} LUN {lun}: " + "; ".join(f"{v} via {','.join(sorted(p))}" for v, p in sorted(vols.items())))
+    print(f"{shared} shared LUN number(s)")
+
+
 def cmd_cleanup(sc, _):
     sc.login()
     vols = [v for v in sc.getlist("ScVolume", scSerialNumber=sc.ssn) if v.get("name", "").startswith(PREFIX)]
@@ -290,6 +313,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("info")
+    lu = sub.add_parser("luns")
+    lu.add_argument("server", nargs="*", help="limit to these server names")
     s = sub.add_parser("server")
     s.add_argument("wwpn", nargs="+")
     l = sub.add_parser("lifecycle")
@@ -302,7 +327,7 @@ def main():
     a = p.parse_args()
     sc = SC()
     try:
-        {"info": cmd_info, "server": cmd_server, "lifecycle": cmd_lifecycle, "cleanup": cmd_cleanup}[a.cmd](sc, a)
+        {"info": cmd_info, "server": cmd_server, "lifecycle": cmd_lifecycle, "cleanup": cmd_cleanup, "luns": cmd_luns}[a.cmd](sc, a)
     finally:
         sc.logout()
 

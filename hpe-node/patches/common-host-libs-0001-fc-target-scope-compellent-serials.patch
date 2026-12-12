@@ -1,0 +1,581 @@
+From 886adcb41f635d223a169ee0e126b4a2e468dae9 Mon Sep 17 00:00:00 2001
+From: Volodymyr Tsap <5065994+voatsap@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:26:26 +0000
+Subject: [PATCH] FC: scope rescans and remap checks to the volume's SCSI
+ targets; Compellent serials
+
+Dell SC Series (Compellent) numbers LUNs per target port pair, so one host sees
+volume A as LUN 1 on one pair and volume B as LUN 1 on the other, through the
+same HBAs. Scoping a rescan to the HBAs connected to the volume's target WWPNs
+still writes "- - 1" to both hosts and re-adds B (for example right after B was
+unstaged but before it was unmapped), which multipathd then turns into a map
+that goes stale when B is unmapped.
+
+- GetFcScsiTargetsForTargetWwpns maps target WWPNs to host:channel:target via
+  /sys/class/fc_remote_ports/*/scsi_target_id; RescanFcScsiTargetsForLun writes
+  "<channel> <target> <lun>". The login rescan and the remap rescan use them
+  first and fall back to the host scope, and the remap check skips paths on
+  other targets.
+- Compellent paths are identified by their NAA designator, which is the volume
+  serial: the sysfs WWID, and VPD page 0x83 for the fresh inquiry. Page 0x80
+  reads "00055c84-000006db", which getVpd80FromSysfs cannot split and which never
+  equals the volume serial, so remap detection and stale path cleanup never ran
+  for these arrays.
+---
+ linux/device.go               |  78 +++++++++++++++--------
+ linux/fc.go                   | 113 +++++++++++++++++++++++++++++++++-
+ linux/fc_scsitarget_test.go   | 107 ++++++++++++++++++++++++++++++++
+ sgio/sgio_darwin.go           |   5 ++
+ sgio/sgio_linux.go            |  49 +++++++++++++++
+ sgio/sgio_vpd83_linux_test.go |  33 ++++++++++
+ sgio/sgio_windows.go          |   5 ++
+ 7 files changed, 365 insertions(+), 25 deletions(-)
+ create mode 100644 linux/fc_scsitarget_test.go
+ create mode 100644 sgio/sgio_vpd83_linux_test.go
+
+diff --git a/linux/device.go b/linux/device.go
+index c781b4b..1b0c153 100644
+--- a/linux/device.go
++++ b/linux/device.go
+@@ -470,8 +470,12 @@ func rescanLoginVolumeForBackend(volObj *model.Volume) error {
+ 		// FC volume — scope rescan to hosts connected to this volume's target ports
+ 		fcTargetWwpns := getFcTargetWwpns(volObj)
+ 		if len(fcTargetWwpns) > 0 {
++			fcTargets, targetErr := GetFcScsiTargetsForTargetWwpns(fcTargetWwpns)
+ 			fcHosts, fcErr := GetFcHostNumbersForTargetWwpns(fcTargetWwpns)
+-			if fcErr == nil && len(fcHosts) > 0 {
++			if targetErr == nil && len(fcTargets) > 0 {
++				log.Infof("scoped FC rescan to targets %v for lun %s", fcTargets, volObj.LunID)
++				err = RescanFcScsiTargetsForLun(fcTargets, volObj.LunID)
++			} else if fcErr == nil && len(fcHosts) > 0 {
+ 				log.Infof("scoped FC rescan to hosts %v for lun %s", fcHosts, volObj.LunID)
+ 				err = RescanFcHostsForLun(fcHosts, volObj.LunID)
+ 			} else {
+@@ -766,14 +770,7 @@ func cleanupStaleScsiPaths(volume *model.Volume) (err error) {
+ 		}
+ 
+ 		// obtain current path serial using sysfs vpd80 page
+-		var serialNumber string
+-		vendorName, _ := getVendorFromSysfs(h, c, t, l)
+-		if strings.Contains(vendorName, "3PARdata") {
+-			serialNumber, err = getWwidFromSysfs(h, c, t, l)
+-		} else {
+-			// obtain current path serial using sysfs vpd80 page
+-			serialNumber, err = getVpd80FromSysfs(h, c, t, l)
+-		}
++		serialNumber, err := getPathSerialFromSysfs(h, c, t, l)
+ 		//serialNumber, err = getVpd80FromSysfs(h, c, t, l)
+ 		if err != nil {
+ 			log.Debugf("unable to read vpd_pg80 from sysfs for %s:%s:%s:%s err=%s. Continue with other paths", h, c, t, l, err.Error())
+@@ -936,7 +933,19 @@ func handleRemapForSpecificLunID(serialNumber, lunID, accessProtocol string, tar
+ 	// Determine which hosts belong to this volume's targets to avoid false
+ 	// remap detection when another array has a volume at the same LUN ID.
+ 	var scopedHostSet map[string]bool
++	// For FC also the targets: arrays that number LUNs per target port present
++	// another volume under the same LUN id on another target of the same host.
++	var scopedTargets []FcScsiTarget
++	var scopedTargetSet map[string]bool
+ 	if strings.EqualFold(accessProtocol, "fc") && len(fcTargetWwpns) > 0 {
++		if targets, err := GetFcScsiTargetsForTargetWwpns(fcTargetWwpns); err == nil && len(targets) > 0 {
++			scopedTargets = targets
++			scopedTargetSet = make(map[string]bool)
++			for _, t := range targets {
++				scopedTargetSet[hctKey(t.Host, t.Channel, t.Target)] = true
++			}
++			log.Infof("remap check scoped to FC targets %v for lun %s", targets, lunID)
++		}
+ 		scopedHosts, err := GetFcHostNumbersForTargetWwpns(fcTargetWwpns)
+ 		if err == nil && len(scopedHosts) > 0 {
+ 			scopedHostSet = make(map[string]bool)
+@@ -969,6 +978,10 @@ func handleRemapForSpecificLunID(serialNumber, lunID, accessProtocol string, tar
+ 			log.Tracef("skipping remap check for host %s (not in scoped hosts)", h)
+ 			continue
+ 		}
++		if scopedTargetSet != nil && !scopedTargetSet[hctKey(h, c, t)] {
++			log.Tracef("skipping remap check for %s:%s:%s (not in scoped targets)", h, c, t)
++			continue
++		}
+ 		// refresh path serial and update paths if its remapped lun
+ 		remappedLunFound, oldSerial, err := checkRemappedLunPath(h, c, t, l, serialNumber, lunID)
+ 		if err != nil {
+@@ -985,7 +998,10 @@ func handleRemapForSpecificLunID(serialNumber, lunID, accessProtocol string, tar
+ 		// perform SCSI lun rescan to discover new volume paths.
+ 		// Scope the rescan to hosts connected to this volume's targets.
+ 		if strings.EqualFold(accessProtocol, "fc") {
+-			if scopedHostSet != nil {
++			if scopedTargets != nil {
++				log.Infof("scoped FC remap rescan to targets %v for lun %s", scopedTargets, l)
++				RescanFcScsiTargetsForLun(scopedTargets, l)
++			} else if scopedHostSet != nil {
+ 				var hostList []string
+ 				for h := range scopedHostSet {
+ 					hostList = append(hostList, h)
+@@ -1080,13 +1096,7 @@ func cleanupUnmappedDevice(oldSerial string, volumelunID string) error {
+ 							continue
+ 						}
+ 						var currentSerial string
+-						vendorName, _ := getVendorFromSysfs(h, c, t, l)
+-						if strings.Contains(vendorName, "3PARdata") {
+-							currentSerial, err = getWwidFromSysfs(h, c, t, l)
+-						} else {
+-							// obtain current path serial using sysfs vpd80 page
+-							currentSerial, err = getVpd80FromSysfs(h, c, t, l)
+-						}
++						currentSerial, err = getPathSerialFromSysfs(h, c, t, l)
+ 
+ 						//currentSerial, err = getVpd80FromSysfs(h, c, t, l)
+ 						if err != nil {
+@@ -1137,12 +1147,7 @@ func checkRemappedLunPath(h string, c string, t string, l string, serial string,
+ 		return false, "", err
+ 	}
+ 	vendorName, _ := getVendorFromSysfs(h, c, t, l)
+-	if strings.Contains(vendorName, "3PARdata") {
+-		oldSerial, err = getWwidFromSysfs(h, c, t, l)
+-	} else {
+-		// obtain current path serial using sysfs vpd80 page
+-		oldSerial, err = getVpd80FromSysfs(h, c, t, l)
+-	}
++	oldSerial, err = getPathSerialFromSysfs(h, c, t, l)
+ 
+ 	if err != nil {
+ 		return false, "", err
+@@ -1219,7 +1224,12 @@ func getDeviceSerialByHctl(h string, c string, t string, l string) (serial strin
+ 	}
+ 
+ 	disk += diskMap["diskname"]
+-	serial, err = sgio.GetDeviceSerial(disk)
++	if vendorName, _ := getVendorFromSysfs(h, c, t, l); isNaaSerialVendor(vendorName) {
++		// the volume serial is the NAA identifier, so ask for it fresh (VPD page 0x83)
++		serial, err = sgio.GetDeviceNaa(disk)
++	} else {
++		serial, err = sgio.GetDeviceSerial(disk)
++	}
+ 	if err != nil {
+ 		return "", fmt.Errorf("unable to get device serial for %s err %s", disk, err.Error())
+ 	}
+@@ -1266,6 +1276,26 @@ func getWwidFromSysfs(h string, c string, t string, l string) (serial string, er
+ 
+ }
+ 
++// isNaaSerialVendor reports whether volumes of this array vendor are identified
++// by their NAA designator instead of the unit serial number of VPD page 0x80.
++// Dell SC Series (Compellent) reports "<array serial>-<volume index>" on page
++// 0x80, for example "00055c84-000006db", while the volume serial is the NAA
++// identifier.
++func isNaaSerialVendor(vendorName string) bool {
++	return strings.Contains(vendorName, "COMPELNT")
++}
++
++// getPathSerialFromSysfs returns the serial of a path in the form the volume
++// serial uses: the WWID for 3PAR and Compellent, VPD page 0x80 otherwise.
++func getPathSerialFromSysfs(h string, c string, t string, l string) (string, error) {
++	vendorName, _ := getVendorFromSysfs(h, c, t, l)
++	if strings.Contains(vendorName, "3PARdata") || isNaaSerialVendor(vendorName) {
++		return getWwidFromSysfs(h, c, t, l)
++	}
++	// obtain current path serial using sysfs vpd80 page
++	return getVpd80FromSysfs(h, c, t, l)
++}
++
+ func getVpd80FromSysfs(h string, c string, t string, l string) (serial string, err error) {
+ 	vpdPath := fmt.Sprintf("/sys/class/scsi_device/%s:%s:%s:%s/device/vpd_pg80", h, c, t, l)
+ 	out, err := util.FileReadFirstLine(vpdPath)
+diff --git a/linux/fc.go b/linux/fc.go
+index ec355f6..ec4465b 100644
+--- a/linux/fc.go
++++ b/linux/fc.go
+@@ -7,6 +7,8 @@ import (
+ 	"io/ioutil"
+ 	"os"
+ 	"path/filepath"
++	"sort"
++	"strconv"
+ 	"strings"
+ 
+ 	log "github.com/hpe-storage/common-host-libs/logger"
+@@ -17,7 +19,8 @@ import (
+ const fcHostBasePath = "/sys/class/fc_host"
+ const fcHostPortNameFormat = "/sys/class/fc_host/host%s/port_name"
+ const fcHostNodeNameFormat = "/sys/class/fc_host/host%s/node_name"
+-const fcHostScanPathFormat = "/sys/class/scsi_host/host%s/scan"
++// fcHostScanPathFormat is a variable so tests can point it at a temporary directory.
++var fcHostScanPathFormat = "/sys/class/scsi_host/host%s/scan"
+ 
+ // FcHostLIPNameFormat :
+ const FcHostLIPNameFormat = "/sys/class/fc_host/host%s/issue_lip"
+@@ -259,6 +262,114 @@ func RescanFcHostsForLun(hostNumbers []string, lunID string) error {
+ 	return nil
+ }
+ 
++// FcScsiTarget is the SCSI host, channel and target id behind one FC remote port.
++type FcScsiTarget struct {
++	Host    string
++	Channel string
++	Target  string
++}
++
++func (t FcScsiTarget) String() string {
++	return t.Host + ":" + t.Channel + ":" + t.Target
++}
++
++// key returns "h:c:t" with each part as a plain integer, so "00" and "0" match.
++func hctKey(h, c, t string) string {
++	n := func(s string) string {
++		if v, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
++			return strconv.Itoa(v)
++		}
++		return strings.TrimSpace(s)
++	}
++	return n(h) + ":" + n(c) + ":" + n(t)
++}
++
++// GetFcScsiTargetsForTargetWwpns returns the SCSI targets behind the FC remote
++// ports whose WWPN is one of targetWwpns.
++//
++// Some arrays number LUNs per target port, not per host: Dell SC Series
++// (Compellent) presents one volume as LUN 1 on one pair of target ports and
++// another volume as LUN 1 on the other pair, both to the same host and through
++// the same HBAs. A rescan or remap check scoped to the host then reaches the
++// other volume; one scoped to the target does not.
++//
++// Returns (nil, nil) when no target WWPNs are supplied or when no matching
++// remote port has a SCSI target yet; callers fall back to the host scope.
++func GetFcScsiTargetsForTargetWwpns(targetWwpns []string) ([]FcScsiTarget, error) {
++	log.Tracef(">>> GetFcScsiTargetsForTargetWwpns called with targets %v", targetWwpns)
++	defer log.Trace("<<< GetFcScsiTargetsForTargetWwpns")
++
++	if len(targetWwpns) == 0 {
++		return nil, nil
++	}
++	targetSet := make(map[string]bool)
++	for _, t := range targetWwpns {
++		targetSet[normalizeWwpn(t)] = true
++	}
++	entries, err := os.ReadDir(fcRemotePortBasePath)
++	if err != nil {
++		return nil, fmt.Errorf("unable to read %s: %s", fcRemotePortBasePath, err.Error())
++	}
++	var targets []FcScsiTarget
++	for _, entry := range entries {
++		name := entry.Name()
++		// rport directories are named rport-H:B-N (e.g., rport-5:0-0); N is the
++		// remote port number, not the SCSI target id, which is in scsi_target_id.
++		if !strings.HasPrefix(name, "rport-") {
++			continue
++		}
++		portName, err := util.FileReadFirstLine(filepath.Join(fcRemotePortBasePath, name, "port_name"))
++		if err != nil || !targetSet[normalizeWwpn(portName)] {
++			continue
++		}
++		targetID, err := util.FileReadFirstLine(filepath.Join(fcRemotePortBasePath, name, "scsi_target_id"))
++		targetID = strings.TrimSpace(targetID)
++		if err != nil || targetID == "" || strings.HasPrefix(targetID, "-") {
++			// no SCSI target bound to this remote port yet
++			continue
++		}
++		hostBus := strings.SplitN(strings.TrimPrefix(name, "rport-"), "-", 2)[0]
++		parts := strings.SplitN(hostBus, ":", 2)
++		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
++			continue
++		}
++		targets = append(targets, FcScsiTarget{Host: parts[0], Channel: parts[1], Target: targetID})
++	}
++	sort.Slice(targets, func(i, j int) bool { return targets[i].String() < targets[j].String() })
++	if len(targets) > 0 {
++		log.Infof("FC SCSI targets for target WWPNs %v: %v", targetWwpns, targets)
++	}
++	return targets, nil
++}
++
++// RescanFcScsiTargetsForLun scans lunID on the given SCSI targets only, by
++// writing "<channel> <target> <lun>" to each host's scan file.
++func RescanFcScsiTargetsForLun(targets []FcScsiTarget, lunID string) error {
++	log.Tracef(">>> RescanFcScsiTargetsForLun called with targets %v lun %s", targets, lunID)
++	defer log.Trace("<<< RescanFcScsiTargetsForLun")
++
++	if err := ValidateLunID(lunID); err != nil {
++		return err
++	}
++	lun := lunID
++	if lun == "" {
++		lun = "-"
++	}
++	for _, t := range targets {
++		scanPath := fmt.Sprintf(fcHostScanPathFormat, t.Host)
++		if exists, _, _ := util.FileExists(scanPath); !exists {
++			log.Tracef("fc host scan path %s does not exist", scanPath)
++			continue
++		}
++		log.Infof("scanning FC target %s for lun %s (path %s)", t, lunID, scanPath)
++		if err := ioutil.WriteFile(scanPath, []byte(t.Channel+" "+t.Target+" "+lun), 0644); err != nil {
++			log.Errorf("unable to rescan FC target %s for lun %s: %s", t, lunID, err.Error())
++			return err
++		}
++	}
++	return nil
++}
++
+ // verifies if the scsi slaves are fc devices are not
+ func isFibreChannelDevice(slaves []string) bool {
+ 	log.Tracef("isFibreChannelDevice called")
+diff --git a/linux/fc_scsitarget_test.go b/linux/fc_scsitarget_test.go
+new file mode 100644
+index 0000000..2930897
+--- /dev/null
++++ b/linux/fc_scsitarget_test.go
+@@ -0,0 +1,107 @@
++package linux
++
++import (
++	"os"
++	"path/filepath"
++	"reflect"
++	"testing"
++)
++
++func writeRport(t *testing.T, base, name, wwpn, targetID string) {
++	t.Helper()
++	dir := filepath.Join(base, name)
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "port_name"), []byte(wwpn+"\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "scsi_target_id"), []byte(targetID+"\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// A Dell SC Series host: two HBAs (hosts 16 and 17), each logged in to two
++// array ports of different port pairs, plus a port of another array.
++func compellentRports(t *testing.T) {
++	tmp := t.TempDir()
++	orig := fcRemotePortBasePath
++	fcRemotePortBasePath = tmp
++	t.Cleanup(func() { fcRemotePortBasePath = orig })
++	writeRport(t, tmp, "rport-16:0-0", "0x5000d310055c843a", "1")
++	writeRport(t, tmp, "rport-16:0-1", "0x5000d310055c843b", "0")
++	writeRport(t, tmp, "rport-16:0-2", "0x2010a0f479bb9c48", "2")
++	writeRport(t, tmp, "rport-17:0-0", "0x5000d310055c843c", "0")
++	writeRport(t, tmp, "rport-17:0-1", "0x5000d310055c843d", "1")
++	writeRport(t, tmp, "rport-17:0-4", "0x5000d310055c843e", "-1") // no SCSI target bound
++}
++
++func TestGetFcScsiTargetsForTargetWwpns_OnlyTheVolumesPorts(t *testing.T) {
++	compellentRports(t)
++	got, err := GetFcScsiTargetsForTargetWwpns([]string{"5000D310055C843A", "5000d310055c843c"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	want := []FcScsiTarget{{Host: "16", Channel: "0", Target: "1"}, {Host: "17", Channel: "0", Target: "0"}}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("got %v, want %v", got, want)
++	}
++	// The host scope covers both HBAs, so it cannot tell the port pairs apart.
++	hosts, _ := GetFcHostNumbersForTargetWwpns([]string{"5000d310055c843a", "5000d310055c843c"})
++	if len(hosts) != 2 {
++		t.Fatalf("host scope: got %v", hosts)
++	}
++}
++
++func TestGetFcScsiTargetsForTargetWwpns_NoneBoundOrNoneGiven(t *testing.T) {
++	compellentRports(t)
++	if got, err := GetFcScsiTargetsForTargetWwpns([]string{"5000d310055c843e"}); err != nil || got != nil {
++		t.Fatalf("unbound target: got %v, %v", got, err)
++	}
++	if got, err := GetFcScsiTargetsForTargetWwpns(nil); err != nil || got != nil {
++		t.Fatalf("no targets: got %v, %v", got, err)
++	}
++	if got, err := GetFcScsiTargetsForTargetWwpns([]string{"5000d310055c8499"}); err != nil || got != nil {
++		t.Fatalf("unknown target: got %v, %v", got, err)
++	}
++}
++
++func TestRescanFcScsiTargetsForLun_WritesChannelTargetLun(t *testing.T) {
++	tmp := t.TempDir()
++	orig := fcHostScanPathFormat
++	fcHostScanPathFormat = filepath.Join(tmp, "host%s", "scan")
++	t.Cleanup(func() { fcHostScanPathFormat = orig })
++	for _, h := range []string{"16", "17"} {
++		if err := os.MkdirAll(filepath.Join(tmp, "host"+h), 0o755); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(filepath.Join(tmp, "host"+h, "scan"), nil, 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++	targets := []FcScsiTarget{{Host: "16", Channel: "0", Target: "1"}, {Host: "17", Channel: "0", Target: "0"}, {Host: "99", Channel: "0", Target: "0"}}
++	if err := RescanFcScsiTargetsForLun(targets, "5"); err != nil {
++		t.Fatal(err)
++	}
++	for h, want := range map[string]string{"16": "0 1 5", "17": "0 0 5"} {
++		got, _ := os.ReadFile(filepath.Join(tmp, "host"+h, "scan"))
++		if string(got) != want {
++			t.Errorf("host%s scan: got %q, want %q", h, got, want)
++		}
++	}
++	if err := RescanFcScsiTargetsForLun(targets[:1], "x"); err == nil {
++		t.Error("an invalid LUN id must be refused")
++	}
++}
++
++func TestHctKey(t *testing.T) {
++	if hctKey("16", "00", "01") != "16:0:1" || hctKey("16", "0", "1") != "16:0:1" || hctKey("16", "0", "10") == "16:0:1" {
++		t.Fatal("hctKey must compare h:c:t as integers")
++	}
++}
++
++func TestIsNaaSerialVendor(t *testing.T) {
++	if !isNaaSerialVendor("COMPELNT") || isNaaSerialVendor("Nimble") || isNaaSerialVendor("3PARdata") {
++		t.Fatal("only Compellent uses the NAA designator through this helper")
++	}
++}
+diff --git a/sgio/sgio_darwin.go b/sgio/sgio_darwin.go
+index 0dc128d..6f36572 100644
+--- a/sgio/sgio_darwin.go
++++ b/sgio/sgio_darwin.go
+@@ -17,6 +17,11 @@ func GetDeviceSerial(device string) (string, error) {
+ 	return "", nil
+ }
+ 
++// GetDeviceNaa : not implemented on this platform
++func GetDeviceNaa(device string) (string, error) {
++	return "", fmt.Errorf("not implemented")
++}
++
+ //GetNOSVersion :
+ func GetNOSVersion(device string) (string, error) {
+ 	return "", fmt.Errorf("not implemented")
+diff --git a/sgio/sgio_linux.go b/sgio/sgio_linux.go
+index b6121e4..8a3e309 100644
+--- a/sgio/sgio_linux.go
++++ b/sgio/sgio_linux.go
+@@ -4,6 +4,7 @@ package sgio
+ 
+ import (
+ 	"bytes"
++	"encoding/binary"
+ 	"encoding/hex"
+ 	"fmt"
+ 	log "github.com/hpe-storage/common-host-libs/logger"
+@@ -260,6 +261,15 @@ var (
+ 		96,   // Response length
+ 		0,    // Control
+ 	}
++	// Vpd83Inquiry : device identification page
++	Vpd83Inquiry = []uint8{
++		0x12, // Operation Code
++		1,    // EVPD
++		0x83, // VPD Page
++		0,    // Reserved
++		255,  // Response length
++		0,    // Control
++	}
+ )
+ 
+ // Hdr is our version of sg_io_hdr_t that gets passed to the sg_io ioctl
+@@ -423,6 +433,45 @@ func GetDeviceSerial(device string) (string, error) {
+ 	return string(respBuf[4:36]), nil
+ }
+ 
++// GetDeviceNaa returns the NAA designator of the logical unit from VPD page
++// 0x83 as lower-case hex, the form of a volume serial such as
++// 6000d310055c840000000000000006db.
++func GetDeviceNaa(device string) (string, error) {
++	log.Tracef(">>> GetDeviceNaa called for %s", device)
++	defer log.Tracef("<<< GetDeviceNaa")
++	respBuf := make([]byte, 255)
++	if err := ExecIoctl(Vpd83Inquiry, respBuf, device); err != nil {
++		log.Tracef("unable to obtain device identification on device %s, err %s", device, err.Error())
++		return "", err
++	}
++	return ParseVpd83Naa(respBuf)
++}
++
++// ParseVpd83Naa returns the first NAA designator (designator type 3)
++// associated with the logical unit in a VPD page 0x83 response.
++func ParseVpd83Naa(page []byte) (string, error) {
++	if len(page) < 4 || page[1] != 0x83 {
++		return "", fmt.Errorf("not a device identification VPD page")
++	}
++	end := 4 + int(binary.BigEndian.Uint16(page[2:4]))
++	if end > len(page) {
++		end = len(page)
++	}
++	for off := 4; off+4 <= end; {
++		association := (page[off+1] >> 4) & 0x3
++		designatorType := page[off+1] & 0x0f
++		length := int(page[off+3])
++		if off+4+length > end {
++			break
++		}
++		if designatorType == 3 && association == 0 && length > 0 {
++			return hex.EncodeToString(page[off+4 : off+4+length]), nil
++		}
++		off += 4 + length
++	}
++	return "", fmt.Errorf("no NAA designator for the logical unit in VPD page 0x83")
++}
++
+ // CheckSense : checks the sense error code
+ func CheckSense(i *Hdr, s *[]byte) error {
+ 	var b bytes.Buffer
+diff --git a/sgio/sgio_vpd83_linux_test.go b/sgio/sgio_vpd83_linux_test.go
+new file mode 100644
+index 0000000..f40012e
+--- /dev/null
++++ b/sgio/sgio_vpd83_linux_test.go
+@@ -0,0 +1,33 @@
++package sgio
++
++import "testing"
++
++// A device identification page as a Dell SC Series volume returns it: a T10
++// vendor id, the NAA designator of the logical unit, then the relative target
++// port and the target port group (associated with the target port).
++func TestParseVpd83Naa(t *testing.T) {
++	page := []byte{0x00, 0x83, 0x00, 0x00}
++	add := func(desc ...byte) { page = append(page, desc...) }
++	add(0x02, 0x01, 0x00, 0x08, 'C', 'O', 'M', 'P', 'E', 'L', 'N', 'T') // T10 vendor id, LU
++	add(0x01, 0x03, 0x00, 0x10, 0x60, 0x00, 0xd3, 0x10, 0x05, 0x5c, 0x84, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0xdb) // NAA, LU
++	add(0x01, 0x14, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01) // relative target port, target port
++	n := len(page) - 4
++	page[2], page[3] = byte(n>>8), byte(n)
++	page = append(page, make([]byte, 255-len(page))...) // the rest of the response buffer
++	got, err := ParseVpd83Naa(page)
++	if err != nil || got != "6000d310055c840000000000000006db" {
++		t.Fatalf("got %q, %v", got, err)
++	}
++}
++
++func TestParseVpd83Naa_NoLogicalUnitNaa(t *testing.T) {
++	page := []byte{0x00, 0x83, 0x00, 0x0c,
++		0x01, 0x13, 0x00, 0x08, 0x50, 0x00, 0xd3, 0x10, 0x05, 0x5c, 0x84, 0x3a} // NAA of the target port, not the LU
++	if _, err := ParseVpd83Naa(page); err == nil {
++		t.Fatal("a target port NAA is not the volume serial")
++	}
++	if _, err := ParseVpd83Naa([]byte{0x00, 0x80, 0x00, 0x00}); err == nil {
++		t.Fatal("page 0x80 is not a device identification page")
++	}
++}
+diff --git a/sgio/sgio_windows.go b/sgio/sgio_windows.go
+index 922127c..3060223 100644
+--- a/sgio/sgio_windows.go
++++ b/sgio/sgio_windows.go
+@@ -12,6 +12,11 @@ func IsGroupScopedTarget(device string) bool {
+ 	return false
+ }
+ 
++// GetDeviceNaa : not implemented on this platform
++func GetDeviceNaa(device string) (string, error) {
++	return "", fmt.Errorf("not implemented")
++}
++
+ //GetNOSVersion :
+ func GetNOSVersion(device string) (string, error) {
+ 	return "", fmt.Errorf("not implemented")
+-- 
+2.53.0
+

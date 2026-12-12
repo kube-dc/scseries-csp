@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2
+
+- Node plugin: the chart installs a patched HPE CSI node image (`hpeCsiDriver.images.csiNodeDriver`, built by `hpe-node/`). The array numbers LUNs per front-end port pair, so one host can see two volumes as LUN 1, and HPE 3.3.0 rescans `- - <lun>` on every HBA: it re-added a volume the node had just released, and the stale multipath map left behind later made staging fail with "device not found with serial …". The patched plugin rescans and checks remaps on the volume's own SCSI targets only, and identifies Compellent paths by their NAA serial (HPE parsed VPD page 0x80, whose Compellent format it cannot read, so its stale-path cleanup never ran). Only `/bin/csi-driver` differs from HPE's image; the controller keeps HPE's image.
+- `scseries_array_shared_luns` and `scseries_server_shared_luns{server}`: LUN numbers a server sees for more than one volume. Publish logs a warning when a mapping lands on one. The array takes no LUN request in `MapToServer`, so the CSP reports these and cannot avoid them.
+- `hack/sc-probe.py luns`: read-only list of shared LUN numbers.
+- Test fake: four front-end ports in two pairs, LUNs numbered per pair, a fixed pair per volume, as on the array.
+
 ## 0.3.1
 
 - Fix: replays taken by the array's snapshot schedule are no longer reported as CSI snapshots. The HPE driver refuses to delete a volume that lists any snapshot, so a volume with a snapshot profile (StorageClass `snapshotProfile`, or `array-default`) could not be deleted once the first scheduled replay existed.

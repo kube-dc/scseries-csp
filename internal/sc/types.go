@@ -66,11 +66,15 @@ type Mapping struct {
 	ServerHba      *Ref   `json:"serverHba"`
 	ControllerPort *Ref   `json:"controllerPort"`
 	Profile        *Ref   `json:"profile"`
+	// Volume is set in a server's or a volume's MappingList; the ScMapping
+	// list leaves it out (use Profile and the mapping profiles).
+	Volume *Ref `json:"volume"`
 }
 
 type MappingProfile struct {
 	InstanceID string `json:"instanceId"`
 	Server     *Ref   `json:"server"`
+	Volume     *Ref   `json:"volume"`
 }
 
 type Replay struct {

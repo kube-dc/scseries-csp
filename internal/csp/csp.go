@@ -729,7 +729,32 @@ func (s *Service) Publish(ctx context.Context, c *sc.Client, volID string, req P
 		info.TargetNames = append(info.TargetNames, t)
 	}
 	sort.Strings(info.TargetNames)
+	s.warnSharedLun(ctx, c, srv, v.Name, info.LunID)
 	return info, nil
+}
+
+// warnSharedLun logs when this volume's LUN number is also another volume's
+// on the same server. The array assigns LUNs per port pair and takes no LUN
+// request, so the CSP cannot avoid it; a node whose CSI driver rescans "- - <lun>"
+// on all its HBAs reaches both volumes. The check is best effort.
+func (s *Service) warnSharedLun(ctx context.Context, c *sc.Client, srv *sc.Server, volume string, lun int) {
+	shared, err := c.ServerSharedLuns(ctx, srv.InstanceID)
+	if err != nil {
+		s.Log.Debug("shared LUN check failed", "server", srv.Name, "err", err)
+		return
+	}
+	for _, sh := range shared {
+		if sh.Lun != lun {
+			continue
+		}
+		for _, other := range sh.Volumes {
+			if other == volume {
+				s.Log.Warn("LUN number shared on server: the array numbers LUNs per port pair; nodes must rescan by target, not by host",
+					"volume", volume, "server", srv.Name, "lun", lun, "volumes", sh.Volumes)
+				return
+			}
+		}
+	}
 }
 
 // Unpublish removes only this host's mapping profile; other hosts of an RWX volume keep theirs.
