@@ -307,3 +307,52 @@ func TestArrayDefaultsAndArrayDefaultSnapshotProfile(t *testing.T) {
 	_ = a
 	_ = keep
 }
+
+// The array numbers LUNs per port pair and keeps a volume on one pair, so the
+// second volume on a server is LUN 1 again, on the other pair.
+func TestPublishReportsSharedLunNumbers(t *testing.T) {
+	_, c, s, ctx := setup(t)
+	var logs strings.Builder
+	s.Log = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	if _, err := s.AssertHost(ctx, c, HostRequest{Name: "node-a", UUID: "ua", WWPNs: []string{"aa01", "aa02"}}); err != nil {
+		t.Fatal(err)
+	}
+	var infos []PublishInfo
+	for _, name := range []string{"pvc-1", "pvc-2", "pvc-3"} {
+		v, err := s.CreateVolume(ctx, c, CreateVolumeRequest{Name: name, Size: 1 << 30})
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := s.Publish(ctx, c, v.ID, PublishRequest{HostUUID: "ua", AccessProtocol: "fc"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		infos = append(infos, info)
+	}
+	if infos[0].LunID != 1 || infos[1].LunID != 1 || infos[2].LunID != 2 {
+		t.Fatalf("LUNs per port pair: got %d, %d, %d", infos[0].LunID, infos[1].LunID, infos[2].LunID)
+	}
+	if strings.Join(infos[0].TargetNames, ",") == strings.Join(infos[1].TargetNames, ",") || len(infos[1].TargetNames) != 2 {
+		t.Fatalf("the two LUN 1 volumes must be on different port pairs: %v %v", infos[0].TargetNames, infos[1].TargetNames)
+	}
+	if !strings.Contains(logs.String(), "LUN number shared on server") || !strings.Contains(logs.String(), "volume=pvc-2") ||
+		strings.Contains(logs.String(), "volume=pvc-3") {
+		t.Fatalf("expected one shared-LUN warning, for pvc-2:\n%s", logs.String())
+	}
+	want := []sc.SharedLun{{ServerID: "", Server: "node-a", Lun: 1, Volumes: []string{"pvc-1", "pvc-2"}}}
+	for name, get := range map[string]func() ([]sc.SharedLun, error){
+		"array": func() ([]sc.SharedLun, error) { return c.SharedLuns(ctx) },
+		"server": func() ([]sc.SharedLun, error) {
+			srv, _ := s.findServerByUUID(ctx, c, "ua")
+			return c.ServerSharedLuns(ctx, srv.InstanceID)
+		},
+	} {
+		got, err := get()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 1 || got[0].Server != want[0].Server || got[0].Lun != 1 || strings.Join(got[0].Volumes, ",") != "pvc-1,pvc-2" || got[0].ServerID == "" {
+			t.Errorf("%s: got %+v", name, got)
+		}
+	}
+}

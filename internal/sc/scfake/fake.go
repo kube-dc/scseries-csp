@@ -34,6 +34,7 @@ type Array struct {
 
 	mu       sync.Mutex
 	next     int
+	nextPair int // port pair the next newly mapped volume gets
 	volumes  map[string]obj
 	vconf    map[string]obj
 	folders  map[string]obj // volume folders
@@ -53,7 +54,11 @@ type Array struct {
 	Alerts []obj
 }
 
-// New starts a fake array with one admin user and two virtual front-end ports.
+// New starts a fake array with one admin user and four virtual front-end ports
+// in two pairs (ports 0 and 2, ports 1 and 3), one port of each pair per fabric.
+// Like Dell SC Series, it maps each volume through one pair, fixed per volume
+// and alternating between volumes, and numbers LUNs per pair: two volumes on
+// one server can both be LUN 1.
 func New() *Array {
 	a := &Array{User: "Admin", Password: "secret", volumes: map[string]obj{}, vconf: map[string]obj{}, folders: map[string]obj{},
 		sfolders: map[string]obj{}, servers: map[string]obj{}, hbas: map[string]obj{}, profiles: map[string]obj{},
@@ -69,8 +74,8 @@ func New() *Array {
 	for _, n := range []string{"VMware ESXi 6.5", "Red Hat Linux 7.x"} {
 		a.named["ScServerOperatingSystem"] = append(a.named["ScServerOperatingSystem"], obj{"instanceId": a.id(), "name": n, "instanceName": n})
 	}
-	for i := 0; i < 2; i++ { // virtual front-end ports, one per fabric: 5000D31 + serial + port index
-		w := fmt.Sprintf("5000D31%07X%02X", ssnNum, 0x3A+2*i)
+	for i := 0; i < 4; i++ { // virtual front-end ports: 5000D31 + serial + port index
+		w := fmt.Sprintf("5000D31%07X%02X", ssnNum, 0x3A+i)
 		id := fmt.Sprintf("%s.port%d", SSN, i)
 		a.ports[id] = obj{"instanceId": id, "name": w, "wwn": w}
 	}
@@ -398,6 +403,17 @@ func (a *Array) route(method, path string, body obj, apiVersion string) (int, an
 			return 200, s
 		}
 		return 400, errBody("not found")
+	case "ScServer/MappingList":
+		out := []obj{}
+		for _, ms := range a.mappings {
+			for _, m := range ms {
+				if m["server"].(obj)["instanceId"] == id {
+					out = append(out, m)
+				}
+			}
+		}
+		sort.Slice(out, func(i, j int) bool { return fmt.Sprint(out[i]["instanceId"]) < fmt.Sprint(out[j]["instanceId"]) })
+		return 200, out
 	case "ScServer/HbaList":
 		var out []obj
 		for _, h := range a.hbas {
@@ -461,12 +477,21 @@ func (a *Array) mapToServer(volID, serverID string) (int, any) {
 	if _, ok := a.servers[serverID]; !ok {
 		return 400, errBody("server not found")
 	}
+	vol := a.volumes[volID]
+	pair, ok := vol["portPair"].(int)
+	if !ok {
+		pair = a.nextPair
+		a.nextPair = 1 - a.nextPair
+		vol["portPair"] = pair
+	}
+	ports := []string{fmt.Sprintf("%s.port%d", SSN, pair), fmt.Sprintf("%s.port%d", SSN, pair+2)}
 	pid := a.id()
 	a.profiles[pid] = obj{"volume": volID, "server": serverID}
 	used := map[float64]bool{}
 	for _, ms := range a.mappings {
 		for _, m := range ms {
-			if m["server"].(obj)["instanceId"] == serverID {
+			port := m["controllerPort"].(obj)["instanceId"]
+			if m["server"].(obj)["instanceId"] == serverID && (port == ports[0] || port == ports[1]) {
 				used[m["lun"].(float64)] = true
 			}
 		}
@@ -475,8 +500,6 @@ func (a *Array) mapToServer(volID, serverID string) (int, any) {
 	for used[lun] {
 		lun++
 	}
-	port := 0
-	ports := []string{SSN + ".port0", SSN + ".port1"}
 	hbaIDs := []string{}
 	for hid, h := range a.hbas {
 		if h["server"].(obj)["instanceId"] == serverID {
@@ -484,13 +507,12 @@ func (a *Array) mapToServer(volID, serverID string) (int, any) {
 		}
 	}
 	sort.Strings(hbaIDs)
-	for _, hid := range hbaIDs {
+	for i, hid := range hbaIDs {
 		a.mappings[volID] = append(a.mappings[volID], obj{"instanceId": a.id(), "lun": lun,
 			"server": ref(serverID, a.servers[serverID]["name"].(string)), "serverHba": ref(hid, a.hbas[hid]["instanceName"].(string)),
-			"controllerPort": ref(ports[port%2], ""), "profile": ref(pid, "")})
-		port++
+			"volume": ref(volID, vol["name"].(string)), "controllerPort": ref(ports[i%2], ""), "profile": ref(pid, "")})
 	}
-	a.volumes[volID]["mapped"] = true
+	vol["mapped"] = true
 	return 200, obj{"instanceId": pid}
 }
 
@@ -522,6 +544,24 @@ func (a *Array) getList(kind string, body obj) []obj {
 	case "ScServerHba":
 		for _, h := range a.hbas {
 			src = append(src, h)
+		}
+	case "ScMapping": // like the array: no volume reference, only the profile
+		for _, ms := range a.mappings {
+			for _, m := range ms {
+				o := obj{}
+				for k, v := range m {
+					if k != "volume" {
+						o[k] = v
+					}
+				}
+				src = append(src, o)
+			}
+		}
+	case "ScMappingProfile":
+		for pid, pr := range a.profiles {
+			vid, sid := pr["volume"].(string), pr["server"].(string)
+			src = append(src, obj{"instanceId": pid, "volume": ref(vid, a.volumes[vid]["name"].(string)),
+				"server": ref(sid, a.servers[sid]["name"].(string))})
 		}
 	default:
 		src = a.named[kind]

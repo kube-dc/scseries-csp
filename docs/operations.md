@@ -11,6 +11,7 @@
 | `scseries_array_disks{class,state}` | Disks per class: healthy, unhealthy, spare |
 | `scseries_array_active_alerts{severity}` | Active, unacknowledged array alerts |
 | `scseries_array_capacity_bytes{kind}` | available, free, used, allocated, configured |
+| `scseries_array_shared_luns`, `scseries_server_shared_luns{server}` | LUN numbers a server sees for more than one volume (see below) |
 
 Array health is polled by the leader (`monitor.interval`, default 60 s) with the backend credentials.
 
@@ -57,13 +58,40 @@ Limit repairs with `--fix-match <regex>` on the volume or server name.
   Existing tokens are rejected at the next array login, and the driver logs in again.
 - **Token key** (`csp.tokenKey.existingSecret`, key `token-key` = base64 of 32 bytes): generated once by the chart and kept across upgrades. Rotating it invalidates all tokens; the driver logs in again automatically.
 
+## Shared LUN numbers
+
+The array numbers LUNs per front-end port pair, not per server, and keeps each
+volume on one pair. `MapToServer` takes no LUN request (tested on SCOS 7.2,
+REST API 3.0 and 3.4: other fields are ignored, mapping profiles cannot be
+created or changed). Two volumes on one server can therefore both be LUN 1, one
+on each pair. That is valid SCSI, and the CSP cannot prevent it.
+
+HPE CSI Driver 3.3.0 rescans `- - <lun>` on every HBA connected to the volume's
+targets, which on these hosts is every HBA: it reaches the other volume with the
+same number too. A volume the node had just unstaged, but that was not unmapped
+yet, comes back, multipathd builds a map for it, and the map goes stale once the
+volume is unmapped. When the array later gives that LUN number to a new volume
+on the same pair, staging fails with "device not found with serial …".
+HPE also reads the unit serial (VPD page 0x80) of Compellent paths, which it
+cannot parse, so its own stale-path cleanup never runs for this array.
+
+The chart therefore installs a patched node plugin (`hpe-node/`): rescans and
+remap checks go to the volume's own SCSI targets (`<channel> <target> <lun>`),
+and Compellent paths are identified by their NAA serial. Shared LUN numbers are
+harmless with it. The CSP logs a warning when a publish lands on a shared LUN,
+and the monitor exports the count; `hack/sc-probe.py luns` lists them.
+
+A map left behind by the unpatched plugin stays until it is flushed on the node
+(`multipath -ll` shows it with failed paths and no holder):
+`multipath -f <map> && multipath`.
+
 ## Troubleshooting
 
 | Symptom | Cause |
 |---|---|
 | PVC Pending, controller log: `Post "http://<csp>:8080/containers/v1/tokens": ... i/o timeout` | the CNI applies the CSP's NetworkPolicy to the host-network HPE controller; set `networkPolicy.hostNetworkCIDRs` |
 | PVC Pending: "no topology key found for node" | node lacks the `csi.hpe.com/zone` label, or the node plugin has not restarted since it was added |
-| Pod: "device not found with serial …" | the node's multipath configuration does not claim the volume (WWID exception, `find_multipaths`), or no FC path to the array |
+| Pod: "device not found with serial …" | the node's multipath configuration does not claim the volume (WWID exception, `find_multipaths`), or no FC path to the array, or a stale map from an unpatched node plugin holds the paths (see "Shared LUN numbers") |
 | Importer or VM pod: "Permission denied" on `/dev/...` | containerd `device_ownership_from_security_context` is off |
 | Node `kubevirt.io/schedulable=false`, virt-handler "too many open files" | `fs.inotify.max_user_instances` too low |
 | CSP log: "WWPNs … belong to SC servers outside folder" | ports pinned in a legacy server object, see [array setup](array-setup.md) |

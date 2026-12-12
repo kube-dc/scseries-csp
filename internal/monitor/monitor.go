@@ -22,6 +22,10 @@ type Metrics struct {
 	Disks    *prometheus.GaugeVec
 	Alerts   *prometheus.GaugeVec
 	LastPoll *prometheus.GaugeVec
+	// SharedLuns counts LUN numbers that one server sees for more than one
+	// volume: in total per array, and per server where there are any.
+	SharedLuns       *prometheus.GaugeVec
+	ServerSharedLuns *prometheus.GaugeVec
 }
 
 // NewMetrics registers the collectors on reg.
@@ -39,8 +43,12 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Active, unacknowledged Storage Center alerts by severity."}, []string{"array", "ssn", "severity"}),
 		LastPoll: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "scseries_array_last_poll_timestamp_seconds",
 			Help: "Unix time of the last successful poll."}, []string{"array"}),
+		SharedLuns: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "scseries_array_shared_luns",
+			Help: "LUN numbers that a server sees for more than one volume (the array numbers LUNs per port pair), summed over servers."}, []string{"array", "ssn"}),
+		ServerSharedLuns: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "scseries_server_shared_luns",
+			Help: "LUN numbers this server sees for more than one volume; only servers with any are listed."}, []string{"array", "ssn", "server"}),
 	}
-	reg.MustRegister(m.Up, m.Status, m.Capacity, m.Disks, m.Alerts, m.LastPoll)
+	reg.MustRegister(m.Up, m.Status, m.Capacity, m.Disks, m.Alerts, m.LastPoll, m.SharedLuns, m.ServerSharedLuns)
 	return m
 }
 
@@ -142,6 +150,20 @@ func (m *Metrics) Poll(ctx context.Context, c *sc.Client) error {
 	for s, n := range sev {
 		m.Alerts.WithLabelValues(array, ssn, s).Set(float64(n))
 	}
+	shared, err := c.SharedLuns(ctx)
+	if err != nil {
+		m.Up.WithLabelValues(array).Set(0)
+		return err
+	}
+	m.ServerSharedLuns.DeletePartialMatch(prometheus.Labels{"array": array})
+	perServer := map[string]int{}
+	for _, s := range shared {
+		perServer[s.Server]++
+	}
+	for server, n := range perServer {
+		m.ServerSharedLuns.WithLabelValues(array, ssn, server).Set(float64(n))
+	}
+	m.SharedLuns.WithLabelValues(array, ssn).Set(float64(len(shared)))
 	m.Up.WithLabelValues(array).Set(1)
 	m.LastPoll.WithLabelValues(array).Set(float64(time.Now().Unix()))
 	return nil

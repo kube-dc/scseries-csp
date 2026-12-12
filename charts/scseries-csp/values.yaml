@@ -114,3 +114,9 @@ hpeCsiDriver:
   disableNodeConfiguration: true   # do not rewrite /etc/multipath.conf (see docs/node-requirements.md)
   disableNodeMonitor: true         # never "clean up" multipath devices of other arrays
   disableHostDeletion: true
+  # The node plugin with the Dell SC Series fixes (hpe-node/ in this repository):
+  # FC rescans and remap checks scoped to the volume's SCSI targets, and
+  # Compellent paths identified by their NAA serial. Only /bin/csi-driver differs
+  # from HPE's v3.3.0 image. The controller keeps HPE's image.
+  images:
+    csiNodeDriver: docker.io/shalb/hpe-csi-driver:v3.3.0-sc.1@sha256:5223b80d0eca094073f5ce13849d925ad0d09f802a8dee419e22859fd549b373

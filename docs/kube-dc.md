@@ -15,8 +15,8 @@
 Site specifics (array address, certificate pin, credentials via `existingSecret`, storage profiles per tier) belong in a separate values file that is not committed:
 
 ```bash
-helm pull oci://ghcr.io/kube-dc/charts/scseries-csp --version 0.3.1 --untar   # for values-kube-dc.yaml
-helm upgrade --install scseries-csp oci://ghcr.io/kube-dc/charts/scseries-csp --version 0.3.1 \
+helm pull oci://ghcr.io/kube-dc/charts/scseries-csp --version 0.3.2 --untar   # for values-kube-dc.yaml
+helm upgrade --install scseries-csp oci://ghcr.io/kube-dc/charts/scseries-csp --version 0.3.2 \
   -n hpe-storage --create-namespace -f scseries-csp/values-kube-dc.yaml -f site.yaml
 ```
 
