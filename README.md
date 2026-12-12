@@ -72,7 +72,7 @@ The chart sets `accessProtocol: fc`, the CSI secret references and the filesyste
 
 - [Architecture](docs/architecture.md): how CSP calls map to Storage Center objects, HA design, the contract
 - [Array setup](docs/array-setup.md): account, folders, TLS pinning, FC, pitfalls with legacy server objects
-- [Node requirements](docs/node-requirements.md): multipath, containerd, kernel limits, topology labels, KubeVirt
+- [Node requirements](docs/node-requirements.md): multipath, containerd, host LVM filter, kernel limits, topology labels, KubeVirt
 - [Operations](docs/operations.md): metrics, alerts, audit, upgrades, credential rotation, troubleshooting
 - [Testing](docs/testing.md): unit tests, contract test against an array, CSI e2e, failover suites
 - [kube-dc profile](docs/kube-dc.md)

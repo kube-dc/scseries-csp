@@ -22,4 +22,4 @@ helm upgrade --install scseries-csp oci://ghcr.io/kube-dc/charts/scseries-csp --
 
 A site with several tiers declares one class per storage profile, each with its own tier label (`performance`, `balanced`, `capacity`) and the same capability list. To run the HPE node plugin only on FC nodes, add `hpeCsiDriver.node.nodeSelector` with the zone label; a node then gets the plugin when it is labelled.
 
-Node preparation (multipath drop-ins, containerd device ownership, inotify, the zone label) belongs in the node image or provisioning; see [node-requirements.md](node-requirements.md).
+Node preparation (multipath drop-ins, containerd device ownership, the host LVM filter, inotify, the zone label) belongs in the node image or provisioning; see [node-requirements.md](node-requirements.md).

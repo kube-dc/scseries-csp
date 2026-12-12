@@ -45,6 +45,31 @@ Without it, importer and VM pods fail with "Permission denied" on `/dev/...` (th
   Restart `rke2-agent` (workers) or `rke2-server` (servers) one node at a time; running containers keep running. Verify with `containerd config dump | grep device_ownership`: the rendered `config.toml` itself still shows `false`, the drop-in overrides it.
 - It applies to containers created after the restart, on every node a VM may run on or migrate to.
 
+## Host LVM
+
+Tenants often put LVM inside raw block volumes: VM disks, database volumes. A host with the default LVM configuration scans every block device, and udev auto-activates any volume group it finds. Its LVs then hold the volume's multipath device. When the volume is released, `NodeUnstageVolume` fails with `Error deleting device dm-N: dm-N is used either by LVM or other dm Device`, so the volume can neither detach nor be deleted. If the volume moves to another node (live migration, RWX), the same volume group can be active on two hosts.
+
+The host must never scan or activate LVM inside volumes it attaches for pods. For a host that uses no LVM itself, install [deploy/node/lvmlocal.conf](../deploy/node/lvmlocal.conf) as `/etc/lvm/lvmlocal.conf`. It sets two things:
+
+```
+devices {
+	global_filter = [ "r|.*|" ]
+}
+activation {
+	auto_activation_volume_list = [ ]
+}
+```
+
+- **A host with its own LVM** (root on LVM, local data) accepts its own disks by stable name before the reject rule, and lists its own volume groups for auto-activation. If root is on LVM, rebuild the initramfs afterwards (`update-initramfs -u` or `dracut -f`).
+- **LVM devices file** (`use_devicesfile = 1`, the default on RHEL 9 and later): LVM then uses only the devices listed in `/etc/lvm/devices/system.devices`, which protects the host as well. But if that file does not exist, for example on a host installed without LVM, LVM falls back to scanning every device. The filter above works whether or not the devices file is in use.
+- **No restart needed.** The change applies to the next LVM command and the next udev event. A tenant volume group that is already active on the host stays active until you deactivate it:
+  1. Check that nothing on the host uses its LVs: `dmsetup info -c -o name,open` shows open count 0, and `/proc/mounts` lists none of them.
+  2. Run `vgchange -an <vg>` **before** writing the filter. Once the filter is in place, LVM no longer sees the VG.
+  3. Deactivating removes only the host's device-mapper tables. The pod or VM keeps using the volume underneath.
+- **Verify:** `pvs` and `vgs` print nothing, and `dmsetup ls` lists no tenant LVs.
+
+This is not specific to SC volumes: Ceph RBD and other CSI block volumes need the same.
+
 ## Kernel limits
 
 ```

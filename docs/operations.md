@@ -93,6 +93,7 @@ A map left behind by the unpatched plugin stays until it is flushed on the node
 | PVC Pending: "no topology key found for node" | node lacks the `csi.hpe.com/zone` label, or the node plugin has not restarted since it was added |
 | Pod: "device not found with serial …" | the node's multipath configuration does not claim the volume (WWID exception, `find_multipaths`), or no FC path to the array, or a stale map from an unpatched node plugin holds the paths (see "Shared LUN numbers") |
 | Importer or VM pod: "Permission denied" on `/dev/...` | containerd `device_ownership_from_security_context` is off |
+| PV stays Released, or the volume cannot attach to another node (Multi-Attach); node plugin: "Error deleting device dm-N: dm-N is used either by LVM or other dm Device" | the host activated LVM inside the volume (a tenant volume group); deactivate it and install the host LVM filter (node requirements, "Host LVM") |
 | Node `kubevirt.io/schedulable=false`, virt-handler "too many open files" | `fs.inotify.max_user_instances` too low |
 | CSP log: "WWPNs … belong to SC servers outside folder" | ports pinned in a legacy server object, see [array setup](array-setup.md) |
 | CSP log: "storage center certificate fingerprint … is not pinned" | certificate changed, or a controller with its own certificate; add its fingerprint |
